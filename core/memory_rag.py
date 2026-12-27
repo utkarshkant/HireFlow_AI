@@ -3,8 +3,6 @@ Conversation memory system for tracking search history and context.
 
 The session's history is a plain list of LangChain messages
 (HumanMessage = what the recruiter did, AIMessage = what the system answered).
-This replaces the deprecated ConversationBufferMemory: the list can be passed
-straight into any chat model or prompt (e.g. as a MessagesPlaceholder).
 """
 
 import logging

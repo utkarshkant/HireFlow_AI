@@ -2,8 +2,8 @@
 Intelligent search routing system using LangChain RunnableBranch.
 Routes queries to shallow or deep search based on complexity and LLM analysis.
 
-    inputs --> [decide route once] --> RunnableBranch --> shallow_search (vector only)
-                                                      --> deep_search    (multi-query + hybrid + RRF + LLM rerank)
+    inputs --> [decide route once] --> RunnableBranch --+--> shallow_search (vector only)
+                                                        +--> deep_search    (multi-query + hybrid + RRF + LLM rerank)
 """
 
 from typing import Dict, Any, List, Optional
@@ -20,13 +20,16 @@ logger = get_logger(__name__)
 
 RRF_K = 60  # Standard Reciprocal Rank Fusion constant
 
+
 class SearchRouter:
     """Routes search queries to appropriate search strategy (shallow vs deep)"""
 
-    def __init__(self,
-                 hybrid_indexer: Optional[HybridIndexer] = None,
+    def __init__(self, hybrid_indexer: Optional[HybridIndexer] = None,
                  vector_store: Optional[VectorStore] = None):
-        """
+        """Pass in the HybridIndexer that already holds the indexed resumes.
+
+        (A brand-new HybridIndexer has an empty BM25 index, so searching it
+        would always return nothing.)
         """
         self.hybrid_indexer = hybrid_indexer or HybridIndexer(vector_store)
         self.vector_store = vector_store or self.hybrid_indexer.vector_store
@@ -36,24 +39,24 @@ class SearchRouter:
         if GOOGLE_API_KEY:
             try:
                 self.llm = ChatGoogleGenerativeAI(
-                    model = LLM_MODEL,
-                    google_api_key = GOOGLE_API_KEY,
-                    temperature = 0.1
+                    model=LLM_MODEL,
+                    google_api_key=GOOGLE_API_KEY,
+                    temperature=0.1
                 )
             except Exception as e:
                 logger.warning(f"Router LLM unavailable: {e}")
 
         self.search_chain = self.build_search_chain()
 
+    # ------------------------------------------------------------------ helpers
 
-    # helpers
     @staticmethod
     def format_result(result: Dict[str, Any], search_type: str, query: str) -> Dict[str, Any]:
         """Give shallow and deep results the same shape"""
-        metadata = {k: v for k, v in result.get('metadata', {}).items if k != 'page_content'}
+        metadata = {k: v for k, v in result.get('metadata', {}).items() if k != 'page_content'}
         return {
             'candidate_id': result.get('candidate_id', metadata.get('candidate_id', 'unknown')),
-            'name': result.get('name', metadata.get('name', 'unknown')),
+            'name': result.get('name', metadata.get('name', 'Unknown')),
             'score': result.get('score', 0.0),
             'text': result.get('text', result.get('page_content', '')),
             'metadata': metadata,
@@ -73,18 +76,18 @@ class SearchRouter:
                     fused[cid] = {**result, 'rrf_score': 0.0, 'query_count': 0}
                 fused[cid]['rrf_score'] += 1.0 / (RRF_K + rank)
                 fused[cid]['query_count'] += 1
-
         for item in fused.values():
             item['score'] = item['rrf_score']
-
         return sorted(fused.values(), key=lambda x: x['rrf_score'], reverse=True)
 
-    # chain
+    # ------------------------------------------------------------------ chain
+
     def build_search_chain(self):
         """Build the RunnableBranch search chain"""
-        
+
         def shallow_search(inputs: Dict[str, Any]) -> Dict[str, Any]:
-            query = inputs['query']
+            """Fast vector-only search (falls back to keyword/hybrid search if Pinecone is down)"""
+            query = inputs["query"]
             top_k = inputs.get("top_k", 5)
             filters = inputs.get("filters")
 
@@ -95,7 +98,6 @@ class SearchRouter:
                 else:
                     results = self.hybrid_indexer.search_resumes(query, top_k)
                     search_type = "shallow_keyword"
-
             except Exception as e:
                 logger.error(f"Shallow search failed: {e}")
                 results, search_type = [], "shallow_failed"
@@ -108,27 +110,27 @@ class SearchRouter:
             }
 
         def deep_search(inputs: Dict[str, Any]) -> Dict[str, Any]:
-            query = inputs['query']
+            """Comprehensive search: multi-query -> hybrid search per query -> RRF -> LLM rerank"""
+            query = inputs["query"]
             top_k = inputs.get("top_k", 5)
             jd_context = inputs.get("jd_context", "")
 
             try:
-                # multi-query
-                queries = [query] = [q for q in self.multi_query.generate_queries(query, 3) if q != query]
-                logger.info(f"Deep search queries created: {queries}")
+                # 1. Multi-query: the original query plus LLM-written variations
+                queries = [query] + [q for q in self.multi_query.generate_queries(query, 3) if q != query]
+                logger.info(f"Deep search queries: {queries}")
 
-                # hybrid (bm25 + vector) search
+                # 2. Hybrid (BM25 + vector) search for every query
                 ranked_lists = [self.hybrid_indexer.search_resumes(q, top_k * 2) for q in queries]
 
-                # reciprocal rank fusion across the queries
+                # 3. Reciprocal Rank Fusion across the queries
                 fused = self.reciprocal_rank_fusion(ranked_lists)[: top_k * 2]
 
-                # LLM reranking of the fused shortlist
+                # 4. LLM reranking of the fused shortlist
                 if fused and self.llm:
                     fused = self.llm_rerank(fused, query, jd_context)
 
                 results = fused[:top_k]
-
                 return {
                     "results": [self.format_result(r, "deep_hybrid_reranked", query) for r in results],
                     "search_type": "deep_hybrid_reranked",
@@ -139,10 +141,10 @@ class SearchRouter:
 
             except Exception as e:
                 logger.error(f"Deep search failed: {e}")
-                return shallow_search(inputs)
+                return shallow_search(inputs)   # shallow never calls deep, so no loop
 
         def route_search(inputs: Dict[str, Any]) -> str:
-            """Route to appropriate search strategy"""
+            """Route to appropriate search strategy based on query complexity and user preference"""
             query = inputs.get("query", "")
             search_mode = inputs.get("search_mode", "auto")
 
@@ -165,22 +167,22 @@ class SearchRouter:
                     decision = self.llm.invoke(routing_prompt).text.strip().lower().strip('"\'.')
                     if decision in ("shallow", "deep"):
                         return decision
-
                 except Exception as e:
-                    logger.warning(f"LLM routing failed: {e}")
+                    logger.warning(f"LLM routing failed, using word-count heuristic: {e}")
 
-            return "shallow" if len(query.split()) <=3 else "deep"  # heuristic fallback
+            # Heuristic fallback: short queries are "simple"
+            return "shallow" if len(query.split()) <= 3 else "deep"
 
+        # Decide the route ONCE and store it in the inputs as "route",
+        # then branch on it (so the routing LLM is called only one time).
         chain = RunnablePassthrough.assign(route=RunnableLambda(route_search)) | RunnableBranch(
             (lambda x: x["route"] == "shallow", RunnableLambda(shallow_search)),
-            RunnableLambda(deep_search)
+            RunnableLambda(deep_search)  # default branch = deep
         )
-
         return chain
 
     def llm_rerank(self, results: List[Dict], query: str, jd_context: str) -> List[Dict]:
-        """Use LLM to rerank search results"""
-
+        """Use LLM to intelligently rerank search results"""
         if not results or not self.llm:
             return results
 
@@ -210,10 +212,10 @@ class SearchRouter:
             response = self.llm.invoke(rerank_prompt)
             numbers = [int(x) for x in re.findall(r"\d+", response.text)]
 
-            # keep valid
+            # Keep valid, unique numbers in the LLM's order; append any it forgot
             order = []
             for num in numbers:
-                if 1 <= num <= len(results) and (num -1) not in order:
+                if 1 <= num <= len(results) and (num - 1) not in order:
                     order.append(num - 1)
             order += [i for i in range(len(results)) if i not in order]
 
@@ -221,11 +223,44 @@ class SearchRouter:
             for rank, idx in enumerate(order, start=1):
                 item = dict(results[idx])
                 item['llm_reranked'] = True
-                item['llm)rank'] = rank
+                item['llm_rank'] = rank
                 reranked.append(item)
-
             return reranked
 
         except Exception as e:
             logger.warning(f"LLM rerank failed, keeping fused order: {e}")
             return results
+
+    def search(self, query: str, top_k: int = 5, filters: Optional[Dict] = None,
+               search_mode: str = "auto", jd_context: str = "") -> Dict[str, Any]:
+        """Execute search with routing between shallow and deep strategies"""
+
+        inputs = {
+            "query": query,
+            "top_k": top_k,
+            "filters": filters,
+            "search_mode": search_mode,
+            "jd_context": jd_context
+        }
+
+        try:
+            return self.search_chain.invoke(inputs)
+
+        except Exception as e:
+            logger.error(f"Search chain failed: {e}")
+            return {
+                "results": [],
+                "search_type": "fallback",
+                "query": query,
+                "top_k": top_k,
+                "error": str(e)
+            }
+
+    def get_search_stats(self) -> Dict[str, Any]:
+        """Get search router statistics"""
+        return {
+            "llm_available": self.llm is not None,
+            "vector_store_ready": self.vector_store.is_ready(),
+            "hybrid_indexer_ready": self.hybrid_indexer.get_index_stats()['hybrid_ready'],
+            "search_modes": ["auto", "shallow", "deep"]
+        }
